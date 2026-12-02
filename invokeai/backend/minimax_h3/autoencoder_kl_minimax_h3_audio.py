@@ -578,6 +578,20 @@ class AutoencoderKLMiniMaxH3Audio(ModelMixin, ConfigMixin, AttentionMixin):
             resblock_dilation_sizes=tuple(tuple(int(d) for d in dilation) for dilation in resblock_dilation_sizes),
         )
 
+    def fold_weight_norm(self) -> None:
+        r"""Fold every `weight_norm` reparametrization into a plain `weight`, in place.
+
+        The checkpoint stores `weight_g` / `weight_v`, so the modules are built with `weight_norm`
+        and folded only after the weights load. Its forward pre-hook rebuilds `weight` before the
+        model cache's autocast forward runs, so a partially loaded model that holds `weight_g` and
+        `weight_v` on different devices fails. Folding computes `g * v / ||v||` once -- the same
+        value the hook computes on every call -- leaving ordinary convolutions the cache can stream.
+        Inference only: the folded model no longer has the training-time parametrization.
+        """
+        for module in self.modules():
+            if hasattr(module, "weight_g") and hasattr(module, "weight_v"):
+                torch.nn.utils.remove_weight_norm(module)
+
     @apply_forward_hook
     def encode(
         self, sample: torch.Tensor, return_dict: bool = True

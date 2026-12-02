@@ -159,9 +159,12 @@ class MiniMaxH3DiffusersModel(ModelLoader):
             case SubModelType.AudioVAE:
                 from invokeai.backend.minimax_h3 import AutoencoderKLMiniMaxH3Audio
 
-                return AutoencoderKLMiniMaxH3Audio.from_pretrained(
+                audio_vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
                     submodel_path, torch_dtype=torch.float32, local_files_only=True
                 )
+                # Before the cache wraps it: weight_norm cannot run partially loaded.
+                audio_vae.fold_weight_norm()
+                return audio_vae
             case _:
                 raise ValueError(f"Unsupported submodel type {submodel_type} for MiniMax H3 models.")
 
