@@ -61,6 +61,7 @@ from invokeai.backend.quantization.fp8_scaled import (
     iter_weight_scale_pairs,
 )
 from invokeai.backend.quantization.int8_convrot import parse_comfy_quant_marker
+from invokeai.backend.quantization.nvfp4_matmul import can_use_nvfp4_matmul, nvfp4_linear
 
 NVFP4_FORMAT = "nvfp4"
 NVFP4_BLOCK_SIZE = 16
@@ -147,6 +148,9 @@ def _decode(
 class NVFP4Linear(DequantizingLinear):
     """A linear layer storing Comfy nvfp4 weights, dequantized per forward.
 
+    With ``nvfp4_compute`` on, :meth:`forward` multiplies on the FP4 tensor cores instead wherever
+    :func:`~invokeai.backend.quantization.nvfp4_matmul.can_use_nvfp4_matmul` allows (see ``nvfp4_matmul``).
+
     Built from the checkpoint's tensors and registered as persistent buffers under their names, so
     ``load_state_dict`` assigns them as stored. The block scales keep their tiled layout but are held as their
     bytes: MPS cannot hold a float8 tensor, and the decode reads them through a table either way. Resident, a
@@ -184,6 +188,21 @@ class NVFP4Linear(DequantizingLinear):
         # `.to(device)` is a no-op when the module is resident; under partial load it streams the packed payload
         # to the compute device for this call.
         return _decode(self.weight.to(device), self.weight_scale, self.weight_scale_2, dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # With `nvfp4_compute` on, the FP4 tensor cores multiply the packed weight as stored; otherwise, and wherever
+        # that path declines or fails, the weight is decoded for this call (`DequantizingLinear.forward`).
+        if not can_use_nvfp4_matmul(x, self.in_features):
+            return super().forward(x)
+        return nvfp4_linear(
+            x,
+            self.weight,
+            self.weight_scale,
+            self.weight_scale_2,
+            self.bias,
+            budget_bytes=self.dequant_transient_bytes(x.dtype),
+            fallback=functools.partial(DequantizingLinear.forward, self),
+        )
 
     def dequant_transient_bytes(self, compute_dtype: torch.dtype) -> int:
         """The weight in the compute dtype, the int32 byte index it is gathered through, and the scale grid.
