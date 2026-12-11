@@ -7,6 +7,7 @@ from invokeai.backend.model_manager.load.model_cache.torch_module_autocast.custo
 )
 from invokeai.backend.patches.layers.base_layer_patch import BaseLayerPatch
 from invokeai.backend.patches.layers.flux_control_lora_layer import FluxControlLoRALayer
+from invokeai.backend.patches.layers.lokr_layer import LoKRLayer
 from invokeai.backend.patches.layers.lora_layer import LoRALayer
 from invokeai.backend.quantization.fp8_scaled import (
     FP8_DTYPE,
@@ -34,6 +35,62 @@ def linear_lora_forward(input: torch.Tensor, lora_layer: LoRALayer, lora_weight:
     x = torch.nn.functional.linear(x, lora_layer.up, bias=lora_layer.bias)
     x *= lora_weight * lora_layer.scale()
     return x
+
+
+def linear_lokr_forward(
+    input: torch.Tensor, lokr_layer: LoKRLayer, lokr_weight: float, out_features: int
+) -> torch.Tensor | None:
+    """The residual of a sidecar linear LoKRLayer, computed without materializing ``kron(w1, w2)``; None where it
+    does not apply and the caller must take the generic path.
+
+    ``kron(w1, w2) @ x`` is ``w1 @ X @ w2.T`` with ``x`` reshaped to ``X = [in1, in2]``: two small matmuls per token
+    instead of building an ``[out, in]`` weight on every forward and multiplying by it. Factored ``w1_a @ w1_b`` is
+    small and multiplied out; factored ``w2_a @ w2_b`` is applied as two matmuls so it stays low-rank.
+
+    Not covered, and left to the generic path: a Tucker core (``t2``) or a 4-D ``w2`` (conv updates), a bias (LyCORIS
+    stores it sparse), and factors whose Kronecker shape does not match the layer.
+    """
+    if lokr_layer.t2 is not None or lokr_layer.bias is not None:
+        return None
+    w2_full = lokr_layer.w2
+    if w2_full is not None and w2_full.dim() != 2:
+        return None
+    if lokr_layer.w1 is not None:
+        w1 = lokr_layer.w1
+    else:
+        assert lokr_layer.w1_a is not None and lokr_layer.w1_b is not None
+        w1 = lokr_layer.w1_a @ lokr_layer.w1_b
+    if w1.dim() != 2:
+        return None
+    out1, in1 = w1.shape
+    if w2_full is not None:
+        out2, in2 = w2_full.shape
+    else:
+        assert lokr_layer.w2_a is not None and lokr_layer.w2_b is not None
+        out2, in2 = lokr_layer.w2_a.shape[0], lokr_layer.w2_b.shape[1]
+    if out1 * out2 != out_features or in1 * in2 != input.shape[-1]:
+        return None
+
+    lead = input.shape[:-1]
+    x = input.reshape(-1, in1, in2)
+
+    def apply_w2(t: torch.Tensor) -> torch.Tensor:
+        """``t @ w2.T`` over the last axis."""
+        if w2_full is not None:
+            return t @ w2_full.t()
+        assert lokr_layer.w2_a is not None and lokr_layer.w2_b is not None
+        return (t @ lokr_layer.w2_b.t()) @ lokr_layer.w2_a.t()
+
+    # Apply whichever factor shrinks the intermediate more first. Per token: w2 first costs in1*in2*out2 to reach
+    # [in1, out2], w1 first costs out1*in1*in2 to reach [out1, in2]; the second matmul then costs out1*in1*out2 or
+    # out1*in2*out2 respectively.
+    if in1 * in2 * out2 + out1 * in1 * out2 <= out1 * in1 * in2 + out1 * in2 * out2:
+        y = torch.matmul(w1, apply_w2(x))
+    else:
+        y = apply_w2(torch.matmul(w1, x))
+    y = y.reshape(*lead, out1 * out2)
+    y *= lokr_weight * lokr_layer.scale()
+    return y
 
 
 def autocast_linear_forward_sidecar_patches(
@@ -67,6 +124,14 @@ def autocast_linear_forward_sidecar_patches(
             output += linear_lora_forward(orig_input, patch, patch_weight)
         elif isinstance(patch, LoRALayer):
             output += linear_lora_forward(input, patch, patch_weight)
+        elif type(patch) is LoKRLayer:
+            # Exactly LoKRLayer: a subclass may change how the update is built from its factors.
+            patch.to(dtype=input.dtype)
+            residual = linear_lokr_forward(input, patch, patch_weight, output.shape[-1])
+            if residual is None:
+                unprocessed_patches_and_weights.append((patch, patch_weight))
+            else:
+                output += residual
         else:
             unprocessed_patches_and_weights.append((patch, patch_weight))
 
